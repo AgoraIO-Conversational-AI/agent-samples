@@ -439,8 +439,9 @@ class TestCreateAgentPayload:
         assert payload["properties"]["avatar"]["vendor"] == "anam"
         assert payload["properties"]["avatar"]["params"]["avatar_id"] == "override_avatar"
 
-    def test_generic_query_param_overrides(self, test_constants):
-        """Test that generic avatar query params override profile defaults"""
+    def test_generic_query_param_overrides(self, test_constants, monkeypatch):
+        """Test that generic avatar query params override profile defaults (allow-listed host)"""
+        monkeypatch.setenv("ALLOWED_URL_OVERRIDE_HOSTS", "override.example.com")
         constants = test_constants.copy()
         constants.update({
             "LLM_URL": "https://api.openai.com/v1/chat/completions",
@@ -541,3 +542,62 @@ class TestCreateAgentPayload:
         # mllm.turn_detection is emitted (and it's what the engine actually uses).
         assert "turn_detection" not in properties
         assert properties["mllm"]["turn_detection"]["mode"] == "server_vad"
+
+
+@pytest.mark.unit
+class TestUrlOverrideSafety:
+    """Query-string URL overrides must never pair a caller-chosen host with a server key."""
+
+    HOSTILE = "https://attacker.example.net/v1/chat/completions"
+
+    def test_hostile_llm_url_without_key_is_ignored(self):
+        from core.agent import safe_url_override
+        default = "https://api.openai.com/v1/chat/completions"
+        assert safe_url_override({"llm_url": self.HOSTILE}, "llm_url", default, "llm_api_key") == default
+
+    def test_hostile_llm_url_with_callers_own_key_is_used(self):
+        from core.agent import safe_url_override
+        default = "https://api.openai.com/v1/chat/completions"
+        q = {"llm_url": self.HOSTILE, "llm_api_key": "callers-own-key"}
+        assert safe_url_override(q, "llm_url", default, "llm_api_key") == self.HOSTILE
+
+    def test_same_host_as_profile_is_allowed(self):
+        from core.agent import safe_url_override
+        default = "https://api.openai.com/v1/chat/completions"
+        other_path = "https://api.openai.com/v1/responses"
+        assert safe_url_override({"llm_url": other_path}, "llm_url", default) == other_path
+
+    def test_localhost_is_allowed(self):
+        from core.agent import safe_url_override
+        assert safe_url_override({"mllm_url": "ws://localhost:9000/x"}, "mllm_url", "wss://x.example") == "ws://localhost:9000/x"
+
+    def test_env_allowlist(self, monkeypatch):
+        from core.agent import safe_url_override
+        monkeypatch.setenv("ALLOWED_URL_OVERRIDE_HOSTS", "my-llm.example.com,.corp.example")
+        assert safe_url_override({"llm_url": "https://my-llm.example.com/v1"}, "llm_url", "https://a.b") == "https://my-llm.example.com/v1"
+        assert safe_url_override({"llm_url": "https://x.corp.example/v1"}, "llm_url", "https://a.b") == "https://x.corp.example/v1"
+        assert safe_url_override({"llm_url": "https://corp.example.evil.net/v1"}, "llm_url", "https://a.b") == "https://a.b"
+
+    def test_lookalike_hosts_rejected(self):
+        from core.agent import safe_url_override
+        default = "https://api.openai.com/v1/chat/completions"
+        for bad in ("https://api.openai.com.evil.net/v1", "https://evil.net/?h=api.openai.com", "https://localhost.evil.net/"):
+            assert safe_url_override({"llm_url": bad}, "llm_url", default) == default
+
+    def test_payload_keeps_profile_llm_url_for_hostile_override(self, test_constants):
+        payload = create_agent_payload("test_channel", test_constants, {"llm_url": self.HOSTILE})
+        llm = payload["properties"].get("llm", {})
+        assert llm.get("url") == test_constants["LLM_URL"]
+        assert llm.get("api_key") == test_constants["LLM_API_KEY"]
+
+
+@pytest.mark.unit
+def test_generic_avatar_base_url_override_ignored_when_not_allowed(test_constants, monkeypatch):
+    monkeypatch.delenv("ALLOWED_URL_OVERRIDE_HOSTS", raising=False)
+    constants = test_constants.copy()
+    constants.update({"AVATAR_VENDOR": "generic", "AVATAR_API_KEY": "server_avatar_key",
+                      "AVATAR_ID": "a1", "AVATAR_API_BASE_URL": "https://avatar.example.com/agora"})
+    payload = create_agent_payload("test_channel", constants,
+                                   {"avatar_api_base_url": "https://attacker.example.net/agora"})
+    params = payload["properties"]["avatar"]["params"]
+    assert params["api_base_url"] == "https://avatar.example.com/agora"

@@ -44,7 +44,14 @@ import copy
 import re
 
 app = Flask(__name__)
-app.secret_key = os.environ.get('FLASK_SECRET_KEY', 'dev-secret-key-change-in-production')
+# Never fall back to a well-known key (anyone could forge session cookies). If FLASK_SECRET_KEY is
+# unset, use a random per-process key: sessions then reset on restart, so set it in .env.
+_flask_secret = os.environ.get('FLASK_SECRET_KEY', '').strip()
+if not _flask_secret:
+    import secrets as _secrets_mod
+    _flask_secret = _secrets_mod.token_hex(32)
+    print("WARNING: FLASK_SECRET_KEY is not set; using a random key (sessions reset on restart).", flush=True)
+app.secret_key = _flask_secret
 # Trust nginx forwarded proto/host so absolute URLs (e.g. OAuth callbacks)
 # are generated with the public HTTPS origin.
 app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)

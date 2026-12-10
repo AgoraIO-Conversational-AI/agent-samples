@@ -6,7 +6,63 @@ import json
 import http.client
 import urllib.parse
 from collections import OrderedDict
+import os
 from core.tokens import build_token_with_rtm
+
+
+# --- Caller-supplied URL overrides --------------------------------------------------------------
+# start-agent accepts query overrides such as ?llm_url=, ?mllm_url= and ?avatar_api_base_url=.
+# The matching api_key comes from the server's .env, so honouring an arbitrary URL would make
+# ConvoAI send YOUR vendor key to whatever host the caller chose. An override is therefore only
+# used when:
+#   - its host is the same host as the profile's configured URL (e.g. a different path/model), or
+#   - its host is localhost / 127.0.0.1, or listed in ALLOWED_URL_OVERRIDE_HOSTS
+#     (comma-separated; an entry starting with "." matches subdomains, e.g. ".example.com"), or
+#   - the caller also supplies its own key for that field (only ?llm_api_key= exists today),
+#     so the server key is not sent.
+# Otherwise the profile's configured URL is used and the refusal is logged.
+_ALWAYS_ALLOWED_OVERRIDE_HOSTS = {"localhost", "127.0.0.1", "::1"}
+
+
+def _url_host(url):
+    try:
+        return (urllib.parse.urlsplit(str(url).strip()).hostname or "").lower().rstrip(".")
+    except ValueError:
+        return ""
+
+
+def _override_host_allowed(host, default_url):
+    if not host:
+        return False
+    if host in _ALWAYS_ALLOWED_OVERRIDE_HOSTS:
+        return True
+    if default_url and host == _url_host(default_url):
+        return True
+    for entry in (os.environ.get("ALLOWED_URL_OVERRIDE_HOSTS") or "").split(","):
+        entry = entry.strip().lower().rstrip(".")
+        if not entry:
+            continue
+        if entry.startswith("."):
+            if host.endswith(entry) or host == entry[1:]:
+                return True
+        elif host == entry:
+            return True
+    return False
+
+
+def safe_url_override(query_params, param, default, caller_key_param=None):
+    """Return the ?param= override only if it cannot leak a server-held key; else `default`."""
+    qp = query_params or {}
+    val = qp.get(param)
+    if val is None or str(val).strip() == "":
+        return default
+    if _override_host_allowed(_url_host(val), default):
+        return val
+    if caller_key_param and str(qp.get(caller_key_param) or "").strip():
+        return val  # caller supplies its own key, so the server key is not sent there
+    print(f"[url-override] ignored ?{param}= (host {_url_host(val) or '?'!r} not allowed and no "
+          f"caller key); using the configured URL. See ALLOWED_URL_OVERRIDE_HOSTS.", flush=True)
+    return default
 
 
 def build_auth_header(constants):
@@ -258,7 +314,7 @@ def build_mllm_config(constants, query_params=None):
         "enable": True,
         "predefined_tools": ["_publish_message"],
         "vendor": vendor,
-        "url": query_params.get('mllm_url') or constants.get("MLLM_URL") or "",
+        "url": safe_url_override(query_params, 'mllm_url', constants.get("MLLM_URL") or ""),
         "api_key": constants.get("MLLM_API_KEY") or "",
         "messages": [
             {
@@ -429,7 +485,7 @@ def build_avatar_config(avatar_vendor, constants, channel, agent_video_token, qu
         }
     elif avatar_vendor == "generic":
         agora_token_value = agent_video_token if agent_video_token else constants["APP_ID"]
-        api_base_url = query_params.get('avatar_api_base_url', constants.get("AVATAR_API_BASE_URL"))
+        api_base_url = safe_url_override(query_params, 'avatar_api_base_url', constants.get("AVATAR_API_BASE_URL"))
         if not api_base_url:
             raise ValueError(
                 "AVATAR_API_BASE_URL is required when AVATAR_VENDOR=generic. "
@@ -657,7 +713,7 @@ def create_agent_payload(channel, constants, query_params=None, agent_video_toke
         asr_config = build_asr_config(asr_vendor, constants, query_params)
 
         # Get LLM parameters
-        llm_url = query_params.get('llm_url', constants["LLM_URL"])
+        llm_url = safe_url_override(query_params, 'llm_url', constants["LLM_URL"], caller_key_param='llm_api_key')
         llm_api_key = query_params.get('llm_api_key', constants["LLM_API_KEY"])
         llm_model = query_params.get('llm_model', constants["LLM_MODEL"])
 
