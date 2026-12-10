@@ -377,14 +377,20 @@ def build_mcp_servers(constants, query_params=None, channel=None):
 
     Args:
         constants: Dictionary of constants
-        query_params: Optional query parameters for overrides
+        query_params: Ignored for MCP (kept for call compatibility) - see below
         channel: Channel name used as user_id for per-user MCP endpoints
 
     Returns:
         List of MCP server config dicts, or None if not configured
     """
+    # MCP servers come ONLY from the profile (MCP_SERVERS in .env). Query-string
+    # overrides (?mcp_servers= / ?mcp_user_id=) would let any caller point the agent
+    # at arbitrary hosts, including cloud-metadata addresses and internal IPs.
     query_params = query_params or {}
-    mcp_json = query_params.get('mcp_servers', constants.get("MCP_SERVERS"))
+    for _p in ("mcp_servers", "mcp_user_id"):
+        if query_params.get(_p):
+            print(f"[mcp] ignored ?{_p}= (MCP servers come only from the profile)", flush=True)
+    mcp_json = constants.get("MCP_SERVERS")
     if not mcp_json:
         return None
 
@@ -392,8 +398,11 @@ def build_mcp_servers(constants, query_params=None, channel=None):
     if not servers:
         return None
 
-    # Inject user_id (channel name) into endpoint paths for per-user partitioning
-    user_id = query_params.get('mcp_user_id', channel) if query_params else channel
+    # Inject user_id (channel name) into endpoint paths for per-user partitioning.
+    # The channel is caller-supplied, so percent-encode it to keep it one path segment.
+    user_id = urllib.parse.quote(str(channel), safe="") if channel else ""
+    if user_id in (".", ".."):
+        user_id = ""
     if user_id:
         for server in servers:
             endpoint = server.get("endpoint", "").rstrip("/")
