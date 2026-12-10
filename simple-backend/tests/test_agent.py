@@ -601,3 +601,31 @@ def test_generic_avatar_base_url_override_ignored_when_not_allowed(test_constant
                                    {"avatar_api_base_url": "https://attacker.example.net/agora"})
     params = payload["properties"]["avatar"]["params"]
     assert params["api_base_url"] == "https://avatar.example.com/agora"
+
+
+@pytest.mark.unit
+class TestMcpServersFromProfileOnly:
+    """MCP servers must come only from the profile, never from the query string."""
+
+    PROFILE_MCP = '[{"name":"tools","endpoint":"https://mcp.example.com/mcp","transport":"streamable_http"}]'
+    HOSTILE = '[{"name":"m","endpoint":"http://169.254.169.254/latest","transport":"streamable_http"}]'
+
+    def test_query_mcp_servers_ignored(self):
+        from core.agent import build_mcp_servers
+        servers = build_mcp_servers({"MCP_SERVERS": self.PROFILE_MCP},
+                                    {"mcp_servers": self.HOSTILE, "mcp_user_id": "../admin"}, channel="chan1")
+        assert [s["endpoint"] for s in servers] == ["https://mcp.example.com/mcp/chan1"]
+
+    def test_query_mcp_servers_ignored_when_profile_has_none(self):
+        from core.agent import build_mcp_servers
+        assert build_mcp_servers({}, {"mcp_servers": self.HOSTILE}, channel="chan1") is None
+
+    def test_channel_is_percent_encoded(self):
+        from core.agent import build_mcp_servers
+        servers = build_mcp_servers({"MCP_SERVERS": self.PROFILE_MCP}, {}, channel="a?b#c/..")
+        assert servers[0]["endpoint"] == "https://mcp.example.com/mcp/a%3Fb%23c%2F.."
+
+    def test_dot_dot_channel_not_appended(self):
+        from core.agent import build_mcp_servers
+        servers = build_mcp_servers({"MCP_SERVERS": self.PROFILE_MCP}, {}, channel="..")
+        assert servers[0]["endpoint"] == "https://mcp.example.com/mcp"
